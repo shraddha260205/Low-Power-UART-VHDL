@@ -1,0 +1,169 @@
+library IEEE;
+use IEEE.STD_LOGIC_1164.ALL;
+ 
+entity uart_top_lp_tb is                -- a testbench has no ports
+end uart_top_lp_tb;
+ 
+architecture sim of uart_top_lp_tb is
+ 
+    constant CLK_PERIOD : time    := 10 ns;                -- 100 MHz clock
+    constant CLKS       : integer := 16;                   -- clocks per bit (small = fast sim; real 115200 baud = 868)
+    constant BIT_PERIOD : time    := CLK_PERIOD * CLKS;    -- duration of one UART bit
+ 
+    type byte_array is array (0 to 5) of std_logic_vector(7 downto 0);
+    constant TEST_BYTES : byte_array := (x"55", x"A3", x"FF", x"00", x"3C", x"C7");
+ 
+    signal clk       : std_logic := '0';
+    signal rst       : std_logic := '1';
+    signal tx_start  : std_logic := '0';
+    signal tx_data   : std_logic_vector(7 downto 0) := (others => '0');
+    signal tx        : std_logic;
+    signal tx_busy   : std_logic;
+    signal tx_done   : std_logic;
+    signal rx        : std_logic := '1';       -- not used (loopback), keep it high
+    signal rx_data   : std_logic_vector(7 downto 0);
+    signal rx_valid  : std_logic;
+    signal frame_err : std_logic;
+    signal tx_clk_en : std_logic;
+    signal rx_clk_en : std_logic;
+ 
+    signal sim_done       : boolean := false;  -- becomes true to stop the clock
+    signal received_count : integer := 0;      -- good bytes received
+    signal error_count    : integer := 0;      -- framing errors flagged
+    signal mismatch_count : integer := 0;      -- wrong bytes received
+    signal total_cycles   : integer := 0;      -- all clock cycles after reset
+    signal tx_active      : integer := 0;      -- cycles the transmitter gate was open
+    signal rx_active      : integer := 0;      -- cycles the receiver gate was open
+ 
+begin
+ 
+    -- Device Under Test: the whole low-power UART (CLKS_PER_BIT overridden to keep simulation short)
+    dut : entity work.uart_top_lp
+        generic map (
+            CLKS_PER_BIT => CLKS,
+            LOOPBACK     => true
+        )
+        port map (
+            clk       => clk,
+            rst       => rst,
+            tx_start  => tx_start,
+            tx_data   => tx_data,
+            tx        => tx,
+            tx_busy   => tx_busy,
+            tx_done   => tx_done,
+            rx        => rx,
+            rx_data   => rx_data,
+            rx_valid  => rx_valid,
+            frame_err => frame_err,
+            tx_clk_en => tx_clk_en,
+            rx_clk_en => rx_clk_en
+        );
+ 
+    -- Clock generator
+    clk_gen : process
+    begin
+        while not sim_done loop
+            clk <= '0'; wait for CLK_PERIOD / 2;
+            clk <= '1'; wait for CLK_PERIOD / 2;
+        end loop;
+        wait;
+    end process;
+ 
+    -- Stimulus: send each byte, wait until it is finished, then check the gates are closed
+    stim : process
+    begin
+        rst <= '1';
+        wait for 5 * CLK_PERIOD;
+        rst <= '0';
+        wait for 5 * CLK_PERIOD;
+ 
+        -- right after reset everything is idle: both gates must be closed
+        assert tx_clk_en = '0' and rx_clk_en = '0'
+            report "A clock gate is open while idle (after reset)" severity error;
+ 
+        for i in TEST_BYTES'range loop
+            wait until rising_edge(clk);
+            tx_data  <= TEST_BYTES(i);      -- put the byte on the input
+            tx_start <= '1';                -- pulse start for one clock
+            wait until rising_edge(clk);
+            tx_start <= '0';
+            wait until tx_done = '1';       -- transmitter finished this byte
+            wait for 20 * BIT_PERIOD;       -- long idle gap: both gates should close
+ 
+            assert tx_clk_en = '0'
+                report "Transmitter gate is open during idle gap after byte " &
+                       integer'image(i) severity error;
+            assert rx_clk_en = '0'
+                report "Receiver gate is open during idle gap after byte " &
+                       integer'image(i) severity error;
+        end loop;
+ 
+        -- Final result checking
+        if received_count = TEST_BYTES'length and
+           error_count = 0 and
+           mismatch_count = 0 then
+            report "TEST PASSED: all " & integer'image(TEST_BYTES'length) &
+                   " bytes went through the low-power UART correctly" severity note;
+        else
+            report "TEST FAILED: bytes received = " & integer'image(received_count) &
+                   " (expected " & integer'image(TEST_BYTES'length) &
+                   "), framing errors = " & integer'image(error_count) &
+                   ", data mismatches = " & integer'image(mismatch_count) severity error;
+        end if;
+ 
+        report "Transmitter gate open " & integer'image((tx_active * 100) / total_cycles) &
+               " % of cycles, receiver gate open " &
+               integer'image((rx_active * 100) / total_cycles) & " % of cycles" severity note;
+ 
+        sim_done <= true;                   -- stops the clock
+        wait;
+    end process;
+ 
+    -- Monitor: compares every received byte with the byte that was sent
+    monitor : process(clk)
+        variable idx        : integer := 0;
+        variable errs       : integer := 0;
+        variable mismatches : integer := 0;
+    begin
+        if rising_edge(clk) then
+            if rst = '0' then
+                if rx_valid = '1' then
+                    assert idx < TEST_BYTES'length
+                        report "Unexpected extra received byte" severity error;
+                    if idx < TEST_BYTES'length then
+                        if rx_data /= TEST_BYTES(idx) then
+                            mismatches := mismatches + 1;
+                            assert false
+                                report "Data mismatch on byte " & integer'image(idx)
+                                severity error;
+                        end if;
+                    end if;
+                    idx := idx + 1;
+                    received_count <= idx;
+                    mismatch_count <= mismatches;
+                end if;
+                if frame_err = '1' then
+                    errs := errs + 1;
+                    error_count <= errs;
+                end if;
+            end if;
+        end if;
+    end process;
+ 
+    -- Power monitor: counts total cycles and cycles with each gate open
+    power_mon : process(clk)
+    begin
+        if rising_edge(clk) then
+            if rst = '0' then
+                total_cycles <= total_cycles + 1;
+                if tx_clk_en = '1' then
+                    tx_active <= tx_active + 1;
+                end if;
+                if rx_clk_en = '1' then
+                    rx_active <= rx_active + 1;
+                end if;
+            end if;
+        end if;
+    end process;
+ 
+end sim;

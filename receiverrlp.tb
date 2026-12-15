@@ -1,0 +1,219 @@
+library ieee;
+use ieee.std_logic_1164.all;
+
+entity tb_uart_rx_lp is
+end entity;
+
+architecture sim of tb_uart_rx_lp is
+
+    constant CPB   : integer := 16;
+    constant CLK_P : time := 10 ns;
+
+    signal clk       : std_logic := '0';
+    signal rst       : std_logic := '1';
+    signal rx        : std_logic := '1';
+
+    signal rx_data   : std_logic_vector(7 downto 0);
+    signal rx_valid  : std_logic;
+    signal frame_err : std_logic;
+    signal clk_en    : std_logic;
+
+    signal expected   : std_logic_vector(7 downto 0) := (others => '0');
+    signal good_cnt   : integer := 0;
+    signal err_cnt    : integer := 0;
+    signal total_cyc  : integer := 0;
+    signal active_cyc : integer := 0;
+
+begin
+
+    -- Clock generation
+    clk <= not clk after CLK_P/2;
+
+    -- Receiver design
+    dut : entity work.uart_rx_lp
+        generic map (
+            CLKS_PER_BIT => CPB
+        )
+        port map (
+            clk       => clk,
+            rst       => rst,
+            rx        => rx,
+            rx_data   => rx_data,
+            rx_valid  => rx_valid,
+            frame_err => frame_err,
+            clk_en    => clk_en
+        );
+
+    ------------------------------------------------
+    -- Monitor process
+    ------------------------------------------------
+    mon : process(clk)
+    begin
+        if rising_edge(clk) then
+
+            if rst = '0' then
+
+                total_cyc <= total_cyc + 1;
+
+                if clk_en = '1' then
+                    active_cyc <= active_cyc + 1;
+                end if;
+
+            end if;
+
+            if rx_valid = '1' then
+
+                assert rx_data = expected
+                    report "DATA MISMATCH"
+                    severity error;
+
+                good_cnt <= good_cnt + 1;
+
+            end if;
+
+            if frame_err = '1' then
+                err_cnt <= err_cnt + 1;
+            end if;
+
+        end if;
+    end process;
+
+    ------------------------------------------------
+    -- UART stimulus process
+    ------------------------------------------------
+    stim : process
+
+        procedure send (
+            d         : std_logic_vector(7 downto 0);
+            good_stop : boolean := true;
+            gap_bits  : integer := 3
+        ) is
+
+        begin
+
+            expected <= d;
+
+            -- Start bit
+            rx <= '0';
+            wait for CPB * CLK_P;
+
+            -- 8 data bits, LSB first
+            for i in 0 to 7 loop
+
+                rx <= d(i);
+                wait for CPB * CLK_P;
+
+            end loop;
+
+            -- Stop bit
+            if good_stop then
+                rx <= '1';
+            else
+                rx <= '0';
+            end if;
+
+            wait for CPB * CLK_P;
+
+            -- Return to idle
+            rx <= '1';
+
+            -- Idle gap
+            if gap_bits > 0 then
+                wait for gap_bits * CPB * CLK_P;
+            end if;
+
+        end procedure;
+
+    begin
+
+        ------------------------------------------------
+        -- Reset
+        ------------------------------------------------
+        rst <= '1';
+        rx <= '1';
+
+        wait for 100 ns;
+
+        rst <= '0';
+
+        wait for 20 * CLK_P;
+
+        -- Check idle condition
+        assert clk_en = '0'
+            report "Gate should be closed when idle"
+            severity error;
+
+        ------------------------------------------------
+        -- Normal UART frames
+        ------------------------------------------------
+
+        send(x"55");
+        send(x"A3");
+        send(x"FF");
+        send(x"00");
+
+        ------------------------------------------------
+        -- Back-to-back frames
+        -- One idle bit between frames
+        ------------------------------------------------
+
+        send(x"3C", true, 1);
+        send(x"C3");
+
+        ------------------------------------------------
+        -- Framing error test
+        ------------------------------------------------
+
+        send(x"0F", false);
+
+        ------------------------------------------------
+        -- Glitch detection test
+        ------------------------------------------------
+
+        rx <= '0';
+        wait for 3 * CLK_P;
+
+        rx <= '1';
+        wait for 5 * CPB * CLK_P;
+
+        ------------------------------------------------
+        -- Good frame after error and glitch
+        ------------------------------------------------
+
+        send(x"96");
+
+        wait for 10 * CPB * CLK_P;
+
+        ------------------------------------------------
+        -- Final verification
+        ------------------------------------------------
+
+        assert clk_en = '0'
+            report "Gate should be closed when idle (end)"
+            severity error;
+
+        assert good_cnt = 7
+            report "Wrong number of good bytes: "
+                   & integer'image(good_cnt)
+            severity error;
+
+        assert err_cnt = 1
+            report "Wrong number of framing errors: "
+                   & integer'image(err_cnt)
+            severity error;
+
+        report "Gate open for "
+               & integer'image(active_cyc)
+               & " of "
+               & integer'image(total_cyc)
+               & " clock cycles"
+            severity note;
+
+        report "Testbench finished"
+            severity note;
+
+        wait;
+
+    end process;
+
+end architecture;

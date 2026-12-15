@@ -1,0 +1,124 @@
+library IEEE;
+use IEEE.STD_LOGIC_1164.ALL;
+ 
+entity uart_tx_lp_tb is                 -- a testbench has no ports
+end uart_tx_lp_tb;
+ 
+architecture sim of uart_tx_lp_tb is
+ 
+    constant CLK_PERIOD : time    := 10 ns;                -- 100 MHz clock
+    constant CLKS       : integer := 16;                   -- clocks per bit (small = fast sim; real 115200 baud = 868)
+    constant BIT_PERIOD : time    := CLK_PERIOD * CLKS;    -- duration of one UART bit
+ 
+    type byte_array is array (0 to 2) of std_logic_vector(7 downto 0);
+    constant TEST_BYTES : byte_array := (x"55", x"A3", x"FF");
+ 
+    signal clk      : std_logic := '0';
+    signal rst      : std_logic := '1';
+    signal tx_start : std_logic := '0';
+    signal tx_data  : std_logic_vector(7 downto 0) := (others => '0');
+    signal tx       : std_logic;
+    signal tx_busy  : std_logic;
+    signal tx_done  : std_logic;
+    signal clk_en   : std_logic;
+ 
+    signal sim_done      : boolean := false;   -- becomes true to stop the clock
+    signal total_cycles  : integer := 0;       -- all clock cycles after reset
+    signal active_cycles : integer := 0;       -- cycles where the clock gate was open
+ 
+begin
+ 
+    -- Device Under Test (CLKS_PER_BIT is overridden to keep simulation short)
+    dut : entity work.uart_tx_lp
+        generic map (CLKS_PER_BIT => CLKS)
+        port map (
+            clk      => clk,
+            rst      => rst,
+            tx_start => tx_start,
+            tx_data  => tx_data,
+            tx       => tx,
+            tx_busy  => tx_busy,
+            tx_done  => tx_done,
+            clk_en   => clk_en
+        );
+ 
+    -- Clock generator
+    clk_gen : process
+    begin
+        while not sim_done loop
+            clk <= '0'; wait for CLK_PERIOD / 2;
+            clk <= '1'; wait for CLK_PERIOD / 2;
+        end loop;
+        wait;
+    end process;
+ 
+    -- Stimulus: reset, then send each byte and wait until it is finished
+    stim : process
+    begin
+        rst <= '1';
+        wait for 5 * CLK_PERIOD;
+        rst <= '0';
+        wait for 5 * CLK_PERIOD;
+ 
+        for i in TEST_BYTES'range loop
+            wait until rising_edge(clk);
+            tx_data  <= TEST_BYTES(i);      -- put the byte on the input
+            tx_start <= '1';                -- pulse start for one clock
+            wait until rising_edge(clk);
+            tx_start <= '0';
+            wait until tx_done = '1';       -- wait until transmitter finishes
+            wait for 20 * BIT_PERIOD;       -- long idle gap: the clock gate should stay closed
+        end loop;
+ 
+        report "TEST PASSED (if no assertion errors above)" severity note;
+        report "Clock gate open for " & integer'image(active_cycles) & " of " &
+               integer'image(total_cycles) & " cycles ("
+               & integer'image((active_cycles * 100) / total_cycles) & " %)" severity note;
+        sim_done <= true;                   -- stops the clock
+        wait;
+    end process;
+ 
+    -- Checker: watches tx like a receiver and verifies every bit
+    checker : process
+        variable received : std_logic_vector(7 downto 0);
+    begin
+        for i in TEST_BYTES'range loop
+            wait until falling_edge(tx);    -- start bit begins
+            wait for BIT_PERIOD / 2;        -- go to the middle of the start bit
+            assert tx = '0'
+                report "Start bit is not 0" severity error;
+ 
+            for b in 0 to 7 loop            -- 8 data bits, LSB first
+                wait for BIT_PERIOD;
+                received(b) := tx;
+            end loop;
+ 
+            wait for BIT_PERIOD;            -- middle of the stop bit
+            assert tx = '1'
+                report "Stop bit is not 1" severity error;
+ 
+            assert received = TEST_BYTES(i)
+                report "Data mismatch on byte " & integer'image(i) severity error;
+        end loop;
+        wait;
+    end process;
+ 
+    -- Power monitor: counts cycles and checks the gate is closed when idle
+    power_mon : process(clk)
+    begin
+        if rising_edge(clk) then
+            if rst = '0' then
+                total_cycles <= total_cycles + 1;
+                if clk_en = '1' then
+                    active_cycles <= active_cycles + 1;
+                end if;
+                -- idle means: not busy, no start request, no done pulse -> gate must be closed
+                if tx_busy = '0' and tx_start = '0' and tx_done = '0' then
+                    assert clk_en = '0'
+                        report "Clock gate is open while idle" severity error;
+                end if;
+            end if;
+        end if;
+    end process;
+ 
+end sim;
