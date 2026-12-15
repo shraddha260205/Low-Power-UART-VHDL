@@ -37,7 +37,7 @@ The UART communication frame consists of:
 Data is transmitted from the Least Significant Bit (LSB) first.
 
 5. Proposed Low-Power Technique
-6. 
+
 The main feature of this project is the Clock Enable Mechanism.
 In a conventional UART, internal counters and control circuits may continue to operate with the system clock even when communication is not taking place.
 In the proposed Low-Power UART, clock enable signals control the operation of selected internal registers and counters.
